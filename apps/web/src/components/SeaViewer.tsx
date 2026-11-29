@@ -99,7 +99,9 @@ export function SeaViewer({ bottle, weather, phase, onBack }: Props) {
         aria-labelledby={titleId}
         tabIndex={-1}
       >
-        <div className="sea-world" aria-hidden>
+        {/* The scene hides itself from assistive technology while it draws and exposes its
+            notice when it cannot. */}
+        <div className="sea-world">
           <ShoreScene mode="sea" weather={sceneWeather} phase={phase} />
         </div>
         <div className="sea-scrim" aria-hidden />

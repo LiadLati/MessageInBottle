@@ -1333,14 +1333,44 @@ button.avatar {
 .shore-scene.ready canvas {
   opacity: 1;
 }
+/* A lost context leaves a canvas the browser may paint as a broken placeholder. */
+.shore-scene[data-scene-state='lost'] canvas {
+  visibility: hidden;
+}
+/* The scene cannot draw: a readable notice in the upper part of the view, clear of the bottom
+   card or sheet and below the header, above the poster and any scrim. */
 .scene-fallback {
   position: absolute;
-  left: 20px;
-  right: 20px;
-  bottom: 140px;
-  font-size: 12px;
+  z-index: 1;
+  top: 30%;
+  left: var(--gutter-screen);
+  right: var(--gutter-screen);
+  max-width: 440px;
+  margin: 0 auto;
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: rgba(4, 14, 22, 0.82);
+  color: #fff;
+  font-size: 15px;
+  line-height: 1.45;
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.72);
+}
+.scene-fallback p {
+  margin: 0;
+}
+/* The release without its animation (ReleaseFallback). */
+.release-fallback {
+  display: grid;
+  place-items: center;
+  padding: var(--gutter-screen);
+  background: linear-gradient(#0b2d44, #2b4c5c);
+}
+.release-fallback-card {
+  width: 100%;
+  max-width: 420px;
 }
 
 .beat-title {
