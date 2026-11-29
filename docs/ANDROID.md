@@ -139,6 +139,65 @@ Then open **SeaYou** on the emulator. What to check, in order:
 `adb logcat -s Capacitor chromium` shows the WebView console. `chrome://inspect` on the PC
 attaches Chrome DevTools to the debug app (debug builds only).
 
+## 3D scenes (release, bottle at sea, My Shore)
+
+The three scenes are one three.js component (`apps/web/src/components/ShoreScene.tsx`). What a
+person sees in every case:
+
+| The scene… | What shows |
+|---|---|
+| is loading | the sky picture; the 3D canvas fades in once a frame has actually been drawn |
+| is drawing | the live scene; under "Remove animations" (reduced motion) one still frame |
+| cannot draw (no WebGL, no context, an error while building or drawing) | a notice in the upper part of the view with **Try again**; the card or sheet below stays usable |
+| was stopped by the GPU (context lost) | drawing stops at once and a notice says so; if the GPU hands the context back the scene is rebuilt (at most twice per visit) |
+
+Textures never hold the scene back: the first frame waits at most 4 seconds for the five
+essential ones (the scene is procedural and draws without them), the storm textures never wait,
+and a texture that arrives late is put in place then.
+
+The **release** starts its beats only once the throw scene has drawn. If the scene cannot draw,
+stops, or has not drawn within 7 seconds, the release continues as a plain screen ("The sea has
+it. Your bottle is on its way.", then the map). The bottle is sent once, before either view; the
+animation never sends, resends or cancels anything.
+
+### Quality tiers
+
+Each tier is the same real-time scene with the same sky reflections. `high` (pixel ratio up to 2,
+antialiasing, shadow map, glass transmission pass, full water mesh), `medium` (pixel ratio 1.5,
+no antialiasing, lighter meshes), `low` (pixel ratio 1, no shadow map, glass without the
+transmission pass, lighter meshes). A software or emulated GPU (SwiftShader, llvmpipe, the
+Android Emulator's translated GPU) starts on `low`; everything else starts on `high`. While the
+scene runs, each window of drawn frames is measured, and a scene under 20 frames a second steps
+down one tier. The sea scene never renders a shadow map (nothing at sea receives a shadow).
+
+Measured on Chromium's software GPU (SwiftShader, 4 CPU cores), as frames the scene actually
+drew per second (counted from the scene canvas's own WebGL calls), phone viewport 412×915 at
+pixel ratio 2.625:
+
+| | sea | shore |
+|---|---|---|
+| before this change | 0.9 | 1.5 |
+| `high` forced (then steps down within seconds) | 3.0 over the first 8 s | 7.7 |
+| `low` (what SwiftShader starts on) | 16–18 | 14–16 |
+
+The water's surface normals now come from the wave function itself instead of being recomputed
+from the triangles every frame: 3.1 ms → 1.6 ms of CPU per frame for the 110-segment sea on a
+desktop CPU, with normals within 2.7° of the old ones. These are software-GPU figures; they say
+nothing about a particular phone.
+
+### Looking at a scene on a device
+
+With the app open in `chrome://inspect` (debug builds), in the Console:
+
+```js
+document.querySelector('.shore-scene')?.dataset
+// sceneState: loading | ready | failed | lost; sceneQuality: high | medium | low;
+// sceneFrames: frames drawn so far; sceneFps: the last measured window
+```
+
+To compare tiers on one device, set `window.__SEAYOU_SCENE_QUALITY__ = 'low'` (or `'medium'`,
+`'high'`) in the Console and open the scene again. Nothing is stored; restarting the app clears it.
+
 ## Building the release for Google Play
 
 ### The upload key (once)
