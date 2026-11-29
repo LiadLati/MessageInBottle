@@ -171,10 +171,21 @@ test.describe.serial('3D scenes', () => {
     const problems = watch(page);
     await signIn(page, sender);
     const before = await sentCount(request, sender);
+    // The server's answer is held until the release scene has been seen drawing: the sequence
+    // waits on its last beat for the sea, and keeps drawing meanwhile. Without this, a slow
+    // runner can finish the 4.3 s release before the frames are counted.
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    await page.route(/\/api\/bottles\/release$/, async (route) => {
+      await held;
+      await route.continue();
+    });
     await sendLetter(page, recipient);
-    await expectDrawing(page.locator('.shore-scene.throw'));
+    const thrown = page.locator('.shore-scene.throw');
+    await expectDrawing(thrown);
+    answer();
     // The map follows the committed release.
-    await expect(page.locator('.shore-scene.throw')).toHaveCount(0, { timeout: 30_000 });
+    await expect(thrown).toHaveCount(0, { timeout: 30_000 });
     expect(await sentCount(request, sender)).toBe(before + 1);
 
     for (let visit = 0; visit < 3; visit++) {
