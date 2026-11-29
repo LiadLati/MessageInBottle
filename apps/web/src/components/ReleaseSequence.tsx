@@ -1,9 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { prefersReducedMotion } from '../lib/format.js';
 import { useModalKeys } from '../lib/modal.js';
-import { ShoreScene, THROW_BEATS, THROW_TOTAL_S, type ThrowController } from './ShoreScene.js';
+import { ReleaseFallback, type ReleaseStatus } from './ReleaseFallback.js';
+import {
+  ShoreScene,
+  THROW_BEATS,
+  THROW_TOTAL_S,
+  type SceneStatus,
+  type ThrowController,
+} from './ShoreScene.js';
 
-export type ReleaseStatus = 'releasing' | 'committed' | 'failed';
+export type { ReleaseStatus };
+
+// How long the release waits for the scene's first frame before it continues without it. The
+// scene itself gives up on slow textures well before this (TEXTURE_WAIT_MS).
+export const SCENE_WAIT_MS = 7000;
 
 interface Props {
   status: ReleaseStatus;
@@ -14,20 +25,47 @@ interface Props {
 // The nine-beat release (ANIMATION_STORYBOARD.md §A). The release request runs independently of
 // playback: the sequence may finish before the server answers, in which case it holds on the
 // floating frame; the map appears only on commit; a failure rewinds to the sealed letter.
+//
+// The clock starts only once the scene has drawn its first frame, so nobody watches beats over
+// an empty sky. If the scene cannot draw, stops drawing, or has not drawn within SCENE_WAIT_MS,
+// the release continues without it (ReleaseFallback): same request, same outcome.
 export function ReleaseSequence({ status, onFinished, onFailed }: Props) {
+  const [scene, setScene] = useState<'waiting' | 'ready' | 'unavailable'>('waiting');
+  useEffect(() => {
+    if (scene !== 'waiting') return;
+    const id = setTimeout(() => setScene('unavailable'), SCENE_WAIT_MS);
+    return () => clearTimeout(id);
+  }, [scene]);
+  const onSceneStatus = useCallback((s: SceneStatus) => {
+    if (s === 'ready') setScene((prev) => (prev === 'waiting' ? 'ready' : prev));
+    if (s === 'failed' || s === 'lost') setScene('unavailable');
+  }, []);
+  if (scene === 'unavailable') {
+    return <ReleaseFallback status={status} onFinished={onFinished} onFailed={onFailed} />;
+  }
+  return (
+    <AnimatedRelease
+      status={status}
+      onFinished={onFinished}
+      onFailed={onFailed}
+      armed={scene === 'ready'}
+      onSceneStatus={onSceneStatus}
+    />
+  );
+}
+
+function AnimatedRelease({
+  status,
+  onFinished,
+  onFailed,
+  armed,
+  onSceneStatus,
+}: Props & { armed: boolean; onSceneStatus: (s: SceneStatus) => void }) {
   const [t, setT] = useState(0);
   const [done, setDone] = useState(false);
   const controllerRef = useRef<ThrowController | null>(null);
   const startRef = useRef<number | null>(null);
   const [reduced] = useState(() => prefersReducedMotion());
-  // The clock starts when the scene can draw (or after a short grace period on slow devices) so
-  // the beats are seen, not skipped while textures load.
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    const id = setTimeout(() => setArmed(true), 2500);
-    return () => clearTimeout(id);
-  }, []);
-
   useEffect(() => {
     if (done || !armed) return;
     let raf = 0;
@@ -103,9 +141,10 @@ export function ReleaseSequence({ status, onFinished, onFailed }: Props) {
       <div className="world-layer">
         <ShoreScene
           mode="throw"
+          showFallback={false}
+          onStatus={onSceneStatus}
           onController={(c) => {
             controllerRef.current = c;
-            if (c) setArmed(true);
           }}
         />
       </div>
@@ -115,7 +154,9 @@ export function ReleaseSequence({ status, onFinished, onFailed }: Props) {
           Beat {String(beatIndex + 1).padStart(2, '0')} of{' '}
           {String(THROW_BEATS.length).padStart(2, '0')}
         </div>
-        <div className="t-beat">{waiting ? 'Waiting for the sea…' : beat.title}</div>
+        <div className="t-beat">
+          {!armed ? 'Down to the water…' : waiting ? 'Waiting for the sea…' : beat.title}
+        </div>
       </div>
       <div className="transport" onClick={(e) => e.stopPropagation()}>
         <div className="status">
