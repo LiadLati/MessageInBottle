@@ -1,5 +1,6 @@
 import { Suspense, lazy, useState, type ComponentProps, type ComponentType } from 'react';
 import { ErrorBoundary, PartUnavailable } from './ErrorBoundary.js';
+import { ReleaseFallback } from './ReleaseFallback.js';
 import type { OceanMap as OceanMapImpl } from './OceanMap.js';
 import type { ShoreScene as ShoreSceneImpl } from './ShoreScene.js';
 import type { ReleaseSequence as ReleaseSequenceImpl } from './ReleaseSequence.js';
@@ -39,27 +40,32 @@ function Contained<P extends object>({
   source,
   what,
   fallback,
+  errorFallback,
   props,
 }: {
   source: ReturnType<typeof chunk<P>>;
   what: string;
   fallback: React.ReactNode;
+  // Replaces the generic "could not be loaded" panel where the part has a plain alternative.
+  errorFallback?: React.ReactNode;
   props: P;
 }) {
   // The module-level lazy component, replaced only by an explicit retry below.
   const [Loaded, setLoaded] = useState(() => source.get());
   return (
     <ErrorBoundary
-      fallback={(retry) => (
-        <PartUnavailable
-          what={what}
-          retry={() => {
-            source.reset();
-            setLoaded(() => source.get());
-            retry();
-          }}
-        />
-      )}
+      fallback={(retry) =>
+        errorFallback ?? (
+          <PartUnavailable
+            what={what}
+            retry={() => {
+              source.reset();
+              setLoaded(() => source.get());
+              retry();
+            }}
+          />
+        )
+      }
     >
       <Suspense fallback={fallback}>
         <Loaded {...props} />
@@ -96,6 +102,8 @@ export function ReleaseSequence(props: ComponentProps<typeof ReleaseSequenceImpl
       source={ReleaseSequenceChunk}
       what="release sequence"
       fallback={<div className="world-screen" />}
+      // A release whose animation cannot load still completes: the request was already made.
+      errorFallback={<ReleaseFallback {...props} />}
       props={props}
     />
   );

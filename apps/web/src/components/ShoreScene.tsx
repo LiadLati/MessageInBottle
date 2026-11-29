@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { prefersReducedMotion } from '../lib/format.js';
-import { isWebGLAvailable } from '../lib/webgl.js';
+import { webglSupport } from '../lib/webgl.js';
 
 export type SceneMode = 'shore' | 'throw' | 'sea';
 
@@ -23,7 +23,86 @@ interface Props {
   phase?: 'day' | 'night';
   onReady?: () => void;
   onController?: (c: ThrowController | null) => void;
+  // Every change of what the scene shows: drawing, unavailable, or stopped by the GPU.
+  onStatus?: (status: SceneStatus) => void;
+  // Whether the scene shows its own "unavailable" notice. The release sequence shows its own.
+  showFallback?: boolean;
 }
+
+// loading: nothing drawn yet (the poster shows). ready: the first frame is on screen.
+// failed: the scene cannot draw on this device. lost: the GPU took its context away.
+export type SceneStatus = 'loading' | 'ready' | 'failed' | 'lost';
+
+// Progressive quality. Every tier is the same real-time scene with the same sky reflections
+// (without them the water reads as black); lower tiers drop pixel density, antialiasing, the
+// shadow and glass-transmission passes and mesh density. Measured: docs/ANDROID.md, "3D scenes".
+export type SceneQuality = 'high' | 'medium' | 'low';
+const QUALITIES: SceneQuality[] = ['high', 'medium', 'low'];
+
+interface Tier {
+  pixelRatio: number;
+  antialias: boolean;
+  shadows: boolean;
+  transmission: boolean;
+  seaSegments: number;
+  shoreSegments: number;
+  rainSegments: number;
+}
+
+export function tierFor(quality: SceneQuality, wide: boolean, dpr: number): Tier {
+  const ratio = dpr || 1;
+  switch (quality) {
+    case 'high':
+      return {
+        pixelRatio: Math.min(ratio, 2),
+        antialias: true,
+        shadows: true,
+        transmission: true,
+        seaSegments: wide ? 150 : 110,
+        shoreSegments: 96,
+        rainSegments: 1700,
+      };
+    case 'medium':
+      return {
+        pixelRatio: Math.min(ratio, 1.5),
+        antialias: false,
+        shadows: true,
+        transmission: true,
+        seaSegments: wide ? 110 : 80,
+        shoreSegments: 72,
+        rainSegments: 1100,
+      };
+    default:
+      return {
+        pixelRatio: 1,
+        antialias: false,
+        shadows: false,
+        transmission: false,
+        seaSegments: 64,
+        shoreSegments: 56,
+        rainSegments: 700,
+      };
+  }
+}
+
+// The starting tier: an override for comparing tiers on one device (set in DevTools as
+// `window.__SEAYOU_SCENE_QUALITY__ = 'high'` and reopen the scene; nothing is stored), otherwise
+// low on a software or emulated GPU and high everywhere else. A slow device then steps down on
+// its own (measureFrame in createScene).
+export function initialQuality(constrained: boolean): SceneQuality {
+  const forced = (window as { __SEAYOU_SCENE_QUALITY__?: unknown }).__SEAYOU_SCENE_QUALITY__;
+  if (forced === 'high' || forced === 'medium' || forced === 'low') return forced;
+  return constrained ? 'low' : 'high';
+}
+
+// The first frame waits at most this long for the essential textures; the scene is procedural
+// and draws without them, and a texture that arrives later is put in place then.
+export const TEXTURE_WAIT_MS = 4000;
+// Median frame interval above which the scene steps down a tier (under 20 frames a second).
+const SLOW_FRAME_MS = 50;
+const FRAME_WINDOW = 12;
+// A context the GPU restores is rebuilt this many times per visit, no more.
+const MAX_AUTO_RESTORES = 2;
 
 const TEX = {
   skyShore: '/textures/sky-dusk-equirect-1024x512.png',
@@ -91,7 +170,6 @@ const NIGHT_HAZE = new THREE.Color(0x152b35);
 const WEATHER_BLEND_S = 4;
 // Reduced motion keeps the rain legible as a static field at 22%.
 const REDUCED_RAIN_OPACITY = 0.22;
-const RAIN_SEGMENTS = 1700;
 const SPRAY_SPRITES = 7;
 const STORM_CLOUDS = 11;
 
@@ -109,10 +187,14 @@ export const THROW_BEATS = [
   { at: 4.3, name: 'map', title: 'Charted' },
 ] as const;
 
-function makeBottle(env: THREE.Texture | null): {
+function makeBottle(
+  env: THREE.Texture | null,
+  transmissive: boolean,
+): {
   group: THREE.Group;
   cork: THREE.Mesh;
   paper: THREE.Mesh;
+  glass: THREE.MeshPhysicalMaterial;
 } {
   const group = new THREE.Group();
   const profile = [
@@ -140,6 +222,7 @@ function makeBottle(env: THREE.Texture | null): {
     side: THREE.DoubleSide,
   });
   if (env) glass.envMap = env;
+  setTransmission(glass, transmissive, 1);
   const body = new THREE.Mesh(new THREE.LatheGeometry(profile, 48), glass);
   body.castShadow = true;
   group.add(body);
@@ -156,7 +239,7 @@ function makeBottle(env: THREE.Texture | null): {
   );
   cork.position.set(0, 0.318, 0);
   group.add(cork);
-  return { group, cork, paper };
+  return { group, cork, paper, glass };
 }
 
 function rock(size: number): THREE.Mesh {
@@ -180,6 +263,14 @@ function rock(size: number): THREE.Mesh {
   return m;
 }
 
+// Glass without the transmission pass (lower tiers): the same material, drawn as tinted
+// transparency in the main pass instead of refracting a second render of the scene.
+function setTransmission(m: THREE.MeshPhysicalMaterial, on: boolean, full: number) {
+  m.transmission = on ? full : 0;
+  m.opacity = on ? 1 : 0.42;
+  m.needsUpdate = true;
+}
+
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const smooth = (v: number) => {
   const t = clamp01(v);
@@ -189,74 +280,222 @@ const smooth = (v: number) => {
 // Real-time coastal scene ported from the handoff's shore3d.js: displaced water, textured sand
 // with a wet band, scrolling foam, rocks, shells, dune grass, drifting clouds, gulls and a
 // physically-based glass bottle. The parent owns the throw timeline via seek().
-export function ShoreScene({
-  mode,
-  showBottle = true,
-  weather = 'calm',
-  phase = 'night',
-  onReady,
-  onController,
-}: Props) {
-  const hostRef = useRef<HTMLDivElement>(null);
-  const [ready, setReady] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const showBottleRef = useRef(showBottle);
-  useEffect(() => {
-    showBottleRef.current = showBottle;
-  }, [showBottle]);
-  // The scene reads the target through a ref, so a weather change never re-creates the canvas.
-  const weatherRef = useRef<SceneWeather>(weather);
-  const repaintRef = useRef<() => void>(() => {});
-  const phaseRef = useRef(phase);
-  useEffect(() => {
-    weatherRef.current = weather;
-    phaseRef.current = phase;
-    repaintRef.current();
-  }, [weather, phase]);
+interface SceneOptions {
+  mode: SceneMode;
+  quality: SceneQuality;
+  reduced: boolean;
+  weather: () => SceneWeather;
+  phase: () => 'day' | 'night';
+  showBottle: () => boolean;
+  onStatus: (status: SceneStatus) => void;
+  onController: (c: ThrowController | null) => void;
+  // The GPU handed back a lost context; the owner decides whether to rebuild.
+  onRestored: () => void;
+  onQuality: (quality: SceneQuality) => void;
+  textureWaitMs?: number;
+}
 
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    // The canvas belongs to this effect run, not to React: the cleanup below deliberately loses
-    // its GL context, and a re-run (StrictMode, a mode change) must start from a fresh canvas.
-    // No WebGL at all: show the fallback without asking three.js to try, which logs errors
-    // to the console on every visit (audit FE-R-014).
-    if (!isWebGLAvailable()) {
-      queueMicrotask(() => setFailed(true));
-      return;
+export interface SceneHandle {
+  // Draw one frame when no loop is running (weather, phase or bottle changed).
+  repaint(): void;
+  dispose(): void;
+}
+
+type WithMaterial = THREE.Object3D & {
+  geometry?: THREE.BufferGeometry;
+  material?: THREE.Material | THREE.Material[];
+};
+
+function forEachMaterial(root: THREE.Object3D, fn: (m: THREE.Material) => void) {
+  root.traverse((o) => {
+    const m = (o as WithMaterial).material;
+    if (m) (Array.isArray(m) ? m : [m]).forEach(fn);
+  });
+}
+
+// Builds and runs one scene inside `host`. Every way a scene can end (unmount, a failure while
+// building or drawing, the GPU taking the context away) goes through the same teardown, which
+// stops the loop and releases whatever exists by then; nothing the scene creates outlives it.
+export function createScene(host: HTMLElement, opts: SceneOptions): SceneHandle {
+  const { mode, reduced } = opts;
+  const isThrow = mode === 'throw';
+  const isSea = mode === 'sea';
+  // Under reduced motion the shore and the sea are drawn once and held; the release is driven
+  // frame by frame by its parent.
+  const animated = !(reduced && !isThrow);
+  const life = {
+    disposed: false,
+    lost: false,
+    // The GPU handed a lost context back: it is live again and must be released on teardown.
+    restored: false,
+    ready: false,
+    rafId: 0,
+    pageVisible: !document.hidden,
+    inView: true,
+    frames: 0,
+  };
+  const cleanups: Array<() => void> = [];
+  const textures = new Set<THREE.Texture>();
+  const built: { scene: THREE.Scene | null; envTarget: THREE.WebGLRenderTarget | null } = {
+    scene: null,
+    envTarget: null,
+  };
+  let glRenderer: THREE.WebGLRenderer | null = null;
+  let frameFn: (() => void) | null = null;
+  let repaint = () => {};
+  let stepDown: (() => void) | null = null;
+  const canvas = document.createElement('canvas');
+  host.appendChild(canvas);
+
+  const stopLoop = () => {
+    if (life.rafId) cancelAnimationFrame(life.rafId);
+    life.rafId = 0;
+  };
+
+  const teardown = () => {
+    if (life.disposed) return;
+    life.disposed = true;
+    stopLoop();
+    for (const c of cleanups.splice(0)) {
+      try {
+        c();
+      } catch {
+        // Already gone.
+      }
     }
-    const canvas = document.createElement('canvas');
-    host.insertBefore(canvas, host.querySelector('.scene-fallback'));
-    let renderer: THREE.WebGLRenderer;
+    built.scene?.traverse((o) => (o as WithMaterial).geometry?.dispose());
+    if (built.scene) forEachMaterial(built.scene, (m) => m.dispose());
+    for (const t of textures) t.dispose();
+    textures.clear();
+    built.envTarget?.dispose();
+    if (glRenderer) {
+      try {
+        glRenderer.dispose();
+        // Release the GL context explicitly: without this the browser silently evicts the
+        // oldest contexts and an earlier canvas (the map) can go black. A lost context has
+        // nothing left to release.
+        if (!life.lost || life.restored) glRenderer.forceContextLoss();
+      } catch {
+        // The context is already unusable.
+      }
+    }
+    canvas.remove();
+  };
+
+  const fail = (err: unknown) => {
+    if (life.disposed) return;
+    console.error('[SeaYou scene] the 3D scene cannot be drawn:', err);
+    teardown();
+    opts.onStatus('failed');
+  };
+
+  const handle: SceneHandle = { repaint: () => repaint(), dispose: teardown };
+
+  // Context loss: stop drawing at once (every call would be wasted) and say so. If the GPU hands
+  // the context back, the owner rebuilds the scene from scratch rather than patching it.
+  const onLost = (e: Event) => {
+    e.preventDefault();
+    if (life.disposed || life.lost) return;
+    life.lost = true;
+    stopLoop();
+    opts.onStatus('lost');
+  };
+  const onRestored = () => {
+    if (life.disposed) return;
+    life.restored = true;
+    opts.onRestored();
+  };
+  canvas.addEventListener('webglcontextlost', onLost);
+  canvas.addEventListener('webglcontextrestored', onRestored);
+  cleanups.push(() => {
+    canvas.removeEventListener('webglcontextlost', onLost);
+    canvas.removeEventListener('webglcontextrestored', onRestored);
+  });
+
+  // Frame pacing, measured on frames the scene actually drew: the median interval of each
+  // window. Below 20 frames a second the scene steps down one tier.
+  const intervals: number[] = [];
+  let lastFrameAt = 0;
+  const measureFrame = (now: number) => {
+    if (!animated) return;
+    const previous = lastFrameAt;
+    lastFrameAt = now;
+    // The first frames compile shaders and upload textures; they say nothing about pacing.
+    if (!previous || life.frames <= 3) return;
+    intervals.push(now - previous);
+    // A window is twelve frames, or three seconds' worth when frames are that slow, so a device
+    // drawing one frame a second steps down within seconds rather than a minute.
+    const spent = intervals.reduce((a, b) => a + b, 0);
+    if (intervals.length < FRAME_WINDOW && !(intervals.length >= 4 && spent >= 3000)) return;
+    const median = [...intervals].sort((a, b) => a - b)[intervals.length >> 1]!;
+    intervals.length = 0;
+    host.dataset.sceneFps = String(Math.round(1000 / median));
+    if (median > SLOW_FRAME_MS) stepDown?.();
+  };
+
+  // Draws one frame. False when the scene can no longer draw (and has already said so).
+  const renderOnce = (): boolean => {
+    if (life.disposed || life.lost || !frameFn) return false;
     try {
-      renderer = new THREE.WebGLRenderer({
-        canvas,
-        antialias: true,
-        alpha: false,
-        powerPreference: 'high-performance',
-      });
-    } catch {
-      canvas.remove();
-      queueMicrotask(() => setFailed(true));
-      return;
+      frameFn();
+    } catch (err) {
+      fail(err);
+      return false;
     }
-    const reduced = prefersReducedMotion();
+    life.frames++;
+    host.dataset.sceneFrames = String(life.frames);
+    measureFrame(performance.now());
+    return true;
+  };
+  const active = () =>
+    life.ready && !life.disposed && !life.lost && life.pageVisible && life.inView;
+  // One loop at most: a frame is requested only when none is pending.
+  const schedule = () => {
+    if (animated && !life.rafId && active()) life.rafId = requestAnimationFrame(tick);
+  };
+  const tick = () => {
+    life.rafId = 0;
+    if (active() && renderOnce()) schedule();
+  };
+  const resume = () => {
+    lastFrameAt = 0;
+    schedule();
+  };
+
+  let quality = opts.quality;
+  const wide = host.clientWidth >= 900;
+  const tier = tierFor(quality, wide, window.devicePixelRatio);
+  try {
+    glRenderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: tier.antialias,
+      alpha: false,
+      powerPreference: quality === 'low' ? 'default' : 'high-performance',
+    });
+  } catch (err) {
+    fail(err);
+    return handle;
+  }
+
+  try {
+    const renderer = glRenderer;
+    const glassMats: Array<{ m: THREE.MeshPhysicalMaterial; full: number }> = [];
     const w = host.clientWidth || 390;
     const h = host.clientHeight || 700;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(tier.pixelRatio);
     renderer.setSize(w, h, false);
-    renderer.shadowMap.enabled = true;
+    // At sea nothing receives a shadow (the beach is not drawn), so no tier renders a shadow
+    // map there: the same picture without a whole extra pass.
+    renderer.shadowMap.enabled = tier.shadows && !isSea;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.92;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     const scene = new THREE.Scene();
-    const isThrow = mode === 'throw';
     // Sea mode (handoff v2.0 · SEA_SCENE.md): the same engine, water, sky, bottle and weather
     // rigs, with the whole beach block hidden and a tighter fog so the water plane's far edge
     // dissolves into the sky instead of showing as a hard band.
-    const isSea = mode === 'sea';
     scene.fog = new THREE.Fog(
       isThrow ? 0x8d6f52 : 0x466a76,
       isThrow ? 220 : isSea ? 40 : 200,
@@ -275,7 +514,7 @@ export function ShoreScene({
 
     const sun = new THREE.DirectionalLight(0xffe0b8, 3.1);
     sun.position.set(isThrow ? 40 : -46, 16, -70);
-    sun.castShadow = true;
+    sun.castShadow = renderer.shadowMap.enabled;
     sun.shadow.mapSize.set(1024, 1024);
     sun.shadow.camera.near = 1;
     sun.shadow.camera.far = 140;
@@ -287,17 +526,13 @@ export function ShoreScene({
     const hemi = new THREE.HemisphereLight(0xbcd8de, 0x6b5b45, 1.1);
     scene.add(hemi);
 
-    const loader = new THREE.TextureLoader();
-    const load = (url: string) =>
-      new Promise<THREE.Texture>((resolve, reject) => loader.load(url, resolve, undefined, reject));
-
     // Water
     // At sea the camera sits a metre above the surface, so the water needs short wavelengths and
     // a dense mesh near the bottle; the shore's broad far-off swell would read as a tilting slab.
     // The mesh density is the mobile quality limit (SEA_SCENE.md · Performance).
     const wGeo = isSea
-      ? new THREE.PlaneGeometry(320, 320, w >= 900 ? 150 : 110, w >= 900 ? 150 : 110)
-      : new THREE.PlaneGeometry(700, 700, 96, 96);
+      ? new THREE.PlaneGeometry(320, 320, tier.seaSegments, tier.seaSegments)
+      : new THREE.PlaneGeometry(700, 700, tier.shoreSegments, tier.shoreSegments);
     wGeo.rotateX(-Math.PI / 2);
     const water = new THREE.Mesh(
       wGeo,
@@ -490,9 +725,9 @@ export function ShoreScene({
     // volume deliberately excludes the band around the resting bottle, so no streak ever
     // crosses the glass.
     const rainGeo = new THREE.BufferGeometry();
-    const rainArr = new Float32Array(RAIN_SEGMENTS * 6);
-    const rainSeed = new Float32Array(RAIN_SEGMENTS * 4);
-    for (let q = 0; q < RAIN_SEGMENTS; q++) {
+    const rainArr = new Float32Array(tier.rainSegments * 6);
+    const rainSeed = new Float32Array(tier.rainSegments * 4);
+    for (let q = 0; q < tier.rainSegments; q++) {
       rainSeed[q * 4] = (Math.random() - 0.5) * 52;
       rainSeed[q * 4 + 1] = Math.random() * 40;
       rainSeed[q * 4 + 2] = 8 + Math.random() * 40;
@@ -530,7 +765,8 @@ export function ShoreScene({
     }
 
     // Bottle + splash
-    const bottle = makeBottle(null);
+    const bottle = makeBottle(null, tier.transmission);
+    glassMats.push({ m: bottle.glass, full: 1 });
     bottle.group.scale.setScalar(isThrow ? 5 : isSea ? 2.4 : 4.2);
     scene.add(bottle.group);
     const ripples: THREE.Mesh[] = [];
@@ -558,6 +794,8 @@ export function ShoreScene({
         thickness: 0.2,
         transparent: true,
       });
+      setTransmission(dMat, tier.transmission, 0.9);
+      glassMats.push({ m: dMat, full: 0.9 });
       for (let i = 0; i < 14; i++) {
         const mesh = new THREE.Mesh(
           new THREE.SphereGeometry(0.09 + Math.random() * 0.1, 8, 6),
@@ -574,8 +812,6 @@ export function ShoreScene({
       }
     }
 
-    let disposed = false;
-    let running = true;
     let throwT = 0;
     // ---- open-sea rig (mode="sea") — SEA_SCENE.md. Allocated once; weather drives opacity. ----
     const caps: Array<{ sprite: THREE.Sprite; ph: number; bx: number; calm: boolean }> = [];
@@ -625,7 +861,7 @@ export function ShoreScene({
     let swellY = 0;
 
     const timer = new THREE.Timer();
-    const t0 = isThrow ? 0 : isSea ? (weatherRef.current === 'storm' ? 6.2 : 2) : 3;
+    const t0 = isThrow ? 0 : isSea ? (opts.weather() === 'storm' ? 6.2 : 2) : 3;
 
     // Wave amplitude and speed ramp with the weather blend; the mesh itself never changes.
     // Open water rolls harder than the shore break even when calm (1.7 vs 1.0) and only a
@@ -642,35 +878,56 @@ export function ShoreScene({
         : WEATHER.calm.waveSpeed + (WEATHER.storm.waveSpeed - WEATHER.calm.waveSpeed) * k;
 
     // The one surface function: the water mesh and the bottle at sea both sample it, so the
-    // bottle sits *on* the wave it is drawn over rather than on an average height.
-    function surfaceHeight(x: number, z: number, t: number, weatherK: number) {
+    // bottle sits *on* the wave it is drawn over rather than on an average height. It returns
+    // the slope too, so the mesh normals come from the waves themselves instead of being
+    // re-derived from the triangles every frame (measured: two thirds of the water's CPU time).
+    const wave = { y: 0, dx: 0, dz: 0 };
+    function sampleSurface(x: number, z: number, t: number, weatherK: number) {
       const amp = waveAmp(weatherK);
       const speed = waveSpeed(weatherK);
       if (isSea) {
         // Open-water swell: three crossing trains a few metres long plus a short ripple.
-        return (
+        const p1 = x * 0.32 + t * speed * 1.1;
+        const p2 = z * 0.41 - t * speed * 0.85;
+        const p3 = (x + z) * 0.19 + t * speed * 1.6;
+        const p4 = x * 1.3 + z * 0.9 + t * speed * 2.2;
+        const c3 = Math.cos(p3) * 0.18 * 0.19;
+        const c4 = Math.cos(p4) * 0.08;
+        wave.y =
           amp *
-          (Math.sin(x * 0.32 + t * speed * 1.1) * 0.34 +
-            Math.sin(z * 0.41 - t * speed * 0.85) * 0.28 +
-            Math.sin((x + z) * 0.19 + t * speed * 1.6) * 0.18 +
-            Math.sin(x * 1.3 + z * 0.9 + t * speed * 2.2) * 0.08)
-        );
+          (Math.sin(p1) * 0.34 + Math.sin(p2) * 0.28 + Math.sin(p3) * 0.18 + Math.sin(p4) * 0.08);
+        wave.dx = amp * (Math.cos(p1) * 0.34 * 0.32 + c3 + c4 * 1.3);
+        wave.dz = amp * (Math.cos(p2) * 0.28 * 0.41 + c3 + c4 * 0.9);
+        return wave;
       }
-      return (
-        amp *
-        (Math.sin(x * 0.07 + t * speed * 1.1) * 0.34 +
-          Math.sin(z * 0.09 - t * speed * 0.85) * 0.28 +
-          Math.sin((x + z) * 0.045 + t * speed * 1.6) * 0.18)
-      );
+      const p1 = x * 0.07 + t * speed * 1.1;
+      const p2 = z * 0.09 - t * speed * 0.85;
+      const p3 = (x + z) * 0.045 + t * speed * 1.6;
+      const c3 = Math.cos(p3) * 0.18 * 0.045;
+      wave.y = amp * (Math.sin(p1) * 0.34 + Math.sin(p2) * 0.28 + Math.sin(p3) * 0.18);
+      wave.dx = amp * (Math.cos(p1) * 0.34 * 0.07 + c3);
+      wave.dz = amp * (Math.cos(p2) * 0.28 * 0.09 + c3);
+      return wave;
+    }
+    function surfaceHeight(x: number, z: number, t: number, weatherK: number) {
+      return sampleSurface(x, z, t, weatherK).y;
     }
 
+    const wNormal = wGeo.attributes.normal as THREE.BufferAttribute;
     function updateWater(t: number, weatherK = 0) {
       const arr = wPos.array as Float32Array;
+      const nrm = wNormal.array as Float32Array;
       for (let i = 0; i < wPos.count; i++) {
-        arr[i * 3 + 1] = surfaceHeight(wBase[i * 3]!, wBase[i * 3 + 2]!, t, weatherK);
+        const s = sampleSurface(wBase[i * 3]!, wBase[i * 3 + 2]!, t, weatherK);
+        arr[i * 3 + 1] = s.y;
+        // The normal of y = f(x, z) is (-df/dx, 1, -df/dz), normalised.
+        const inv = 1 / Math.sqrt(s.dx * s.dx + 1 + s.dz * s.dz);
+        nrm[i * 3] = -s.dx * inv;
+        nrm[i * 3 + 1] = inv;
+        nrm[i * 3 + 2] = -s.dz * inv;
       }
       wPos.needsUpdate = true;
-      wGeo.computeVertexNormals();
+      wNormal.needsUpdate = true;
     }
 
     function poseThrow(t: number) {
@@ -742,7 +999,7 @@ export function ShoreScene({
     // ---- weather blend ----
     // `blend` is 0 at calm and 1 at storm and moves over WEATHER_BLEND_S. Only materials,
     // lights, fog and the weather groups read it.
-    let blend = weatherRef.current === 'storm' ? 1 : 0;
+    let blend = opts.weather() === 'storm' ? 1 : 0;
     const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
     const tmpA = new THREE.Color();
     const tmpB = new THREE.Color();
@@ -750,7 +1007,7 @@ export function ShoreScene({
       tmpA.setHex(a).lerp(tmpB.setHex(b), k).getHex();
 
     function applyWeather(dt: number) {
-      const target = weatherRef.current === 'storm' ? 1 : 0;
+      const target = opts.weather() === 'storm' ? 1 : 0;
       if (blend !== target) {
         const step = reduced ? 1 : dt / WEATHER_BLEND_S;
         blend = target > blend ? Math.min(target, blend + step) : Math.max(target, blend - step);
@@ -765,7 +1022,7 @@ export function ShoreScene({
       if (scene.fog instanceof THREE.Fog) {
         scene.fog.color.setHex(mix(calm.fog.color, storm.fog.color, k));
         // At night the open sea's haze must sit against a dark sky, or the horizon reads as a band.
-        if (isSea && phaseRef.current === 'night') scene.fog.color.lerp(NIGHT_HAZE, 0.62);
+        if (isSea && opts.phase() === 'night') scene.fog.color.lerp(NIGHT_HAZE, 0.62);
         // Open water has no beach to hide the plane's far edge, so its fog sits much closer.
         scene.fog.near = isSea ? lerp(40, 30, k) : lerp(calm.fog.near, storm.fog.near, k);
         scene.fog.far = isSea ? lerp(240, 190, k) : lerp(calm.fog.far, storm.fog.far, k);
@@ -795,7 +1052,7 @@ export function ShoreScene({
         rim.intensity = lerp(2.4, 5, k);
         // Night: the same dusk sky, dimmed sun and exposure — no second sky is needed to read
         // as after dark, and the key/rim keep the glass legible.
-        const night = phaseRef.current === 'night' ? 1 : 0;
+        const night = opts.phase() === 'night' ? 1 : 0;
         sun.intensity *= lerp(1, 0.3, night);
         hemi.intensity *= lerp(1, 0.55, night);
         renderer.toneMappingExposure *= lerp(1, 0.72, night);
@@ -808,7 +1065,7 @@ export function ShoreScene({
     // Rain streaks fall and wrap; under reduced motion the field is drawn once and held.
     function updateRain(t: number) {
       if (rainMat.opacity <= 0.001) return;
-      for (let q = 0; q < RAIN_SEGMENTS; q++) {
+      for (let q = 0; q < tier.rainSegments; q++) {
         const x = rainSeed[q * 4]!;
         const z = rainSeed[q * 4 + 2]!;
         const speed = rainSeed[q * 4 + 3]!;
@@ -826,8 +1083,7 @@ export function ShoreScene({
       rainPos.needsUpdate = true;
     }
 
-    function frame(force = false) {
-      if (disposed) return;
+    function frame() {
       timer.update();
       const dt = timer.getDelta();
       const t = t0 + (reduced && !isThrow ? 0 : timer.getElapsed());
@@ -892,176 +1148,345 @@ export function ShoreScene({
       } else {
         // Framing per reference C2: the bottle rests a little left of centre in the lower half of
         // the frame, whole and unclipped, with the horizon in the upper third.
-        bottle.group.visible = showBottleRef.current;
+        bottle.group.visible = opts.showBottle();
         bottle.group.position.set(0.55, 0.14, 28.0);
         bottle.group.rotation.set(-1.3, 0.55 + Math.sin(t * 0.25) * 0.03, 0.24);
         cam.position.set(0.5 + Math.sin(t * 0.08) * 0.6, 2.7 + Math.sin(t * 0.21) * 0.09, 36.5);
         cam.lookAt(0.9, 0.7, 26);
       }
       renderer.render(scene, cam);
-      if (running && !force && !(reduced && !isThrow)) requestAnimationFrame(() => frame());
     }
+    frameFn = frame;
+    built.scene = scene;
 
     const controller: ThrowController = {
       seek(t) {
         throwT = t;
-        if (reduced || !running) frame(true);
+        // Without a running loop the parent drives the release frame by frame.
+        if (!animated || !active()) renderOnce();
       },
     };
-    // Under reduced motion the loop renders a single frame; a weather change has to ask for a
-    // new one, exactly as the resize observer does.
-    repaintRef.current = () => {
-      if (!disposed && (reduced || !running)) frame(true);
+    // A weather or phase change, a late texture, a resize: a running loop picks it up; without
+    // one, a single frame is drawn.
+    repaint = () => {
+      if (life.ready && !(animated && active())) renderOnce();
     };
 
-    void (async () => {
+    // One step down the tiers: a lower pixel ratio, then the shadow and glass-transmission
+    // passes. Geometry stays as built, so the scene does not visibly jump.
+    stepDown = () => {
+      const next = QUALITIES[QUALITIES.indexOf(quality) + 1];
+      if (!next) return;
+      quality = next;
+      const t = tierFor(next, wide, window.devicePixelRatio);
+      renderer.setPixelRatio(t.pixelRatio);
+      renderer.setSize(host.clientWidth || w, host.clientHeight || h, false);
+      let recompile = false;
+      if (!t.shadows && renderer.shadowMap.enabled) {
+        renderer.shadowMap.enabled = false;
+        sun.castShadow = false;
+        recompile = true;
+      }
+      if (!t.transmission) for (const g of glassMats) setTransmission(g.m, false, g.full);
+      if (recompile) forEachMaterial(scene, (m) => (m.needsUpdate = true));
+      opts.onQuality(next);
+    };
+
+    // Resolves when the texture is in place, has failed, or the wait is over; never rejects. A
+    // texture that arrives after the wait is still put in place and drawn; one that arrives
+    // after the scene has gone is released at once.
+    const loader = new THREE.TextureLoader();
+    const waitMs = opts.textureWaitMs ?? TEXTURE_WAIT_MS;
+    const loadInto = (url: string, apply: (tex: THREE.Texture) => void) =>
+      new Promise<void>((resolve) => {
+        let settled = false;
+        const settle = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(settle, waitMs);
+        cleanups.push(settle);
+        loader.load(
+          url,
+          (tex) => {
+            if (life.disposed) {
+              tex.dispose();
+              settle();
+              return;
+            }
+            textures.add(tex);
+            try {
+              apply(tex);
+            } catch (err) {
+              fail(err);
+              settle();
+              return;
+            }
+            if (settled) repaint();
+            settle();
+          },
+          undefined,
+          settle,
+        );
+      });
+
+    const applySky = (sky: THREE.Texture) => {
+      sky.mapping = THREE.EquirectangularReflectionMapping;
+      sky.colorSpace = THREE.SRGBColorSpace;
+      scene.background = sky;
+      if (life.lost) return;
+      // Reflections are a refinement: without them the scene still draws.
+      const pmrem = new THREE.PMREMGenerator(renderer);
       try {
-        const [sky, sandTex, wetTex, foamTex, cloudTex] = await Promise.all([
-          load(isThrow ? TEX.skyThrow : TEX.skyShore),
-          load(TEX.sand),
-          load(TEX.sandWet),
-          load(TEX.foam),
-          load(TEX.cloud),
-        ]);
-        // Weather textures load beside the calm ones and never block first paint; if any of
-        // them is missing the scene still renders (tinted sprites carry the read).
-        const weatherTex = await Promise.allSettled([
-          load(TEX.skyStorm),
-          load(TEX.cloudStorm),
-          load(TEX.spray),
-        ]);
-        if (!disposed) {
-          const [stormSkyTex, stormCloudTex, sprayTex] = weatherTex;
-          if (stormSkyTex.status === 'fulfilled') {
-            stormSkyTex.value.mapping = THREE.EquirectangularReflectionMapping;
-            stormSkyTex.value.colorSpace = THREE.SRGBColorSpace;
-            stormSkyMat.map = stormSkyTex.value;
-            stormSkyMat.color.setHex(0xffffff);
-            stormSkyMat.needsUpdate = true;
-          }
-          if (stormCloudTex.status === 'fulfilled') {
-            stormCloudMat.map = stormCloudTex.value;
-            stormCloudMat.needsUpdate = true;
-          }
-          if (sprayTex.status === 'fulfilled') {
-            sprayMat.map = sprayTex.value;
-            sprayMat.needsUpdate = true;
-          }
-        }
-        if (disposed) return;
-        sky.mapping = THREE.EquirectangularReflectionMapping;
-        sky.colorSpace = THREE.SRGBColorSpace;
-        scene.background = sky;
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        scene.environment = pmrem.fromEquirectangular(sky).texture;
-        for (const tx of [sandTex, wetTex, foamTex]) {
-          tx.wrapS = tx.wrapT = THREE.RepeatWrapping;
-        }
-        sandTex.colorSpace = THREE.SRGBColorSpace;
-        sandTex.repeat.set(26, 10);
-        sandMat.map = sandTex;
+        built.envTarget?.dispose();
+        built.envTarget = pmrem.fromEquirectangular(sky);
+        scene.environment = built.envTarget.texture;
+      } catch {
+        built.envTarget = null;
+        scene.environment = null;
+      } finally {
+        pmrem.dispose();
+      }
+    };
+    const essential = [
+      loadInto(isThrow ? TEX.skyThrow : TEX.skyShore, applySky),
+      loadInto(TEX.sand, (tex) => {
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.repeat.set(26, 10);
+        sandMat.map = tex;
         sandMat.needsUpdate = true;
-        wetTex.colorSpace = THREE.SRGBColorSpace;
-        wetTex.repeat.set(20, 3);
-        wetMat.map = wetTex;
+      }),
+      loadInto(TEX.sandWet, (tex) => {
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.repeat.set(20, 3);
+        wetMat.map = tex;
         wetMat.needsUpdate = true;
-        foamTex.repeat.set(12, 1);
-        foamMat.map = foamTex;
+      }),
+      loadInto(TEX.foam, (tex) => {
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(12, 1);
+        foamMat.map = tex;
         foamMat.needsUpdate = true;
-        foam2Mat.map = foamTex.clone();
-        foam2Mat.map.needsUpdate = true;
+        const second = tex.clone();
+        textures.add(second);
+        second.needsUpdate = true;
+        foam2Mat.map = second;
         foam2Mat.needsUpdate = true;
-        cloudMat.map = cloudTex;
+      }),
+      loadInto(TEX.cloud, (tex) => {
+        cloudMat.map = tex;
         cloudMat.needsUpdate = true;
         for (const m of [washMat, lightningMat, ...caps.map((c) => c.sprite.material)]) {
-          m.map = cloudTex;
+          m.map = tex;
           m.needsUpdate = true;
         }
-      } catch {
-        // Textures are decorative: the procedural scene still renders without them.
-      }
-      if (disposed) return;
-      frame();
-      setReady(true);
-      onReady?.();
-      onController?.(isThrow ? controller : null);
-    })();
-
-    const ro = new ResizeObserver(() => {
-      const W = host.clientWidth;
-      const H = host.clientHeight;
-      if (!W || !H) return;
-      renderer.setSize(W, H, false);
-      cam.aspect = W / H;
-      if (!isThrow && !isSea) cam.fov = W >= 900 ? 34 : 40;
-      cam.updateProjectionMatrix();
-      if (reduced) frame(true);
+      }),
+    ];
+    // Storm textures load beside the calm ones and never hold back the first frame; until they
+    // arrive, the tinted sprites carry the storm.
+    void loadInto(TEX.skyStorm, (tex) => {
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      stormSkyMat.map = tex;
+      stormSkyMat.color.setHex(0xffffff);
+      stormSkyMat.needsUpdate = true;
     });
-    ro.observe(host);
-    const io = new IntersectionObserver(
-      (entries) => {
-        const vis = entries[0]?.isIntersecting ?? true;
-        if (vis && !running) {
-          running = true;
-          frame();
-        }
-        if (!vis) running = false;
-      },
-      { threshold: 0.02 },
-    );
-    io.observe(host);
-    const onVis = () => {
-      if (document.hidden) running = false;
-      else if (!running) {
-        running = true;
-        frame();
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
+    void loadInto(TEX.cloudStorm, (tex) => {
+      stormCloudMat.map = tex;
+      stormCloudMat.needsUpdate = true;
+    });
+    void loadInto(TEX.spray, (tex) => {
+      sprayMat.map = tex;
+      sprayMat.needsUpdate = true;
+    });
 
-    return () => {
-      disposed = true;
-      running = false;
-      ro.disconnect();
-      io.disconnect();
-      document.removeEventListener('visibilitychange', onVis);
-      onController?.(null);
-      scene.traverse((o) => {
-        if (o instanceof THREE.Mesh) {
-          const mesh = o as THREE.Mesh<THREE.BufferGeometry, THREE.Material | THREE.Material[]>;
-          mesh.geometry.dispose();
-          const m = mesh.material;
-          (Array.isArray(m) ? m : [m]).forEach((mm) => mm.dispose());
-        }
+    // Ready means a frame is on screen: only a frame actually drawn counts.
+    void Promise.all(essential)
+      .then(() => {
+        if (life.disposed || life.lost || life.ready) return;
+        if (!renderOnce()) return;
+        life.ready = true;
+        cleanups.push(() => opts.onController(null));
+        opts.onStatus('ready');
+        opts.onController(isThrow ? controller : null);
+        schedule();
+      })
+      .catch(fail);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        const W = host.clientWidth;
+        const H = host.clientHeight;
+        if (!W || !H || life.disposed || life.lost) return;
+        renderer.setSize(W, H, false);
+        cam.aspect = W / H;
+        if (!isThrow && !isSea) cam.fov = W >= 900 ? 34 : 40;
+        cam.updateProjectionMatrix();
+        repaint();
       });
-      renderer.dispose();
-      // Release the GL context explicitly: without this the browser silently evicts the oldest
-      // contexts and an earlier canvas (the map) can go black.
-      renderer.forceContextLoss();
-      canvas.remove();
+      ro.observe(host);
+      cleanups.push(() => ro.disconnect());
+    }
+    if (typeof IntersectionObserver !== 'undefined') {
+      const io = new IntersectionObserver(
+        (entries) => {
+          life.inView = entries[0]?.isIntersecting ?? true;
+          if (life.inView) resume();
+          else stopLoop();
+        },
+        { threshold: 0.02 },
+      );
+      io.observe(host);
+      cleanups.push(() => io.disconnect());
+    }
+    const onVisibility = () => {
+      life.pageVisible = !document.hidden;
+      if (life.pageVisible) resume();
+      else stopLoop();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+    document.addEventListener('visibilitychange', onVisibility);
+    cleanups.push(() => document.removeEventListener('visibilitychange', onVisibility));
+  } catch (err) {
+    fail(err);
+  }
+  return handle;
+}
+
+function sceneNotice(mode: SceneMode, status: SceneStatus, noWebGL: boolean): string {
+  const what =
+    mode === 'sea'
+      ? 'The live view of the sea'
+      : mode === 'shore'
+        ? 'The 3D shore'
+        : 'The release animation';
+  const journey = mode === 'sea' ? ' The bottle’s journey is not affected.' : '';
+  if (status === 'lost')
+    return `${what} stopped because the device’s graphics were reset.${journey}`;
+  if (noWebGL) return `${what} needs WebGL, which this device cannot provide.${journey}`;
+  return `${what} could not be drawn on this device.${journey}`;
+}
+
+// Real-time coastal scene ported from the handoff's shore3d.js: displaced water, textured sand
+// with a wet band, scrolling foam, rocks, shells, dune grass, drifting clouds, gulls and a
+// physically-based glass bottle. The parent owns the throw timeline via seek().
+export function ShoreScene({
+  mode,
+  showBottle = true,
+  weather = 'calm',
+  phase = 'night',
+  onReady,
+  onController,
+  onStatus,
+  showFallback = true,
+}: Props) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState<SceneStatus>('loading');
+  const [noWebGL, setNoWebGL] = useState(false);
+  // Bumped to rebuild the scene from scratch: a context the GPU restored, or "Try again".
+  const [attempt, setAttempt] = useState(0);
+  const restores = useRef(0);
+  const handleRef = useRef<SceneHandle | null>(null);
+  // The scene reads these through refs, so a change never re-creates the canvas.
+  const view = useRef({ weather, phase, showBottle });
+  const callbacks = useRef({ onReady, onController, onStatus });
+  useEffect(() => {
+    callbacks.current = { onReady, onController, onStatus };
+  }, [onReady, onController, onStatus]);
+  useEffect(() => {
+    view.current = { weather, phase, showBottle };
+    handleRef.current?.repaint();
+  }, [weather, phase, showBottle]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    let current = true;
+    // Reported after the effect has run, and never once this run has ended.
+    const report = (s: SceneStatus) =>
+      queueMicrotask(() => {
+        if (!current) return;
+        setStatus(s);
+        callbacks.current.onStatus?.(s);
+        if (s === 'ready') callbacks.current.onReady?.();
+      });
+    const support = webglSupport();
+    if (!support.available) {
+      // No WebGL at all: say so without asking three.js to try, which logs errors to the
+      // console on every visit (audit FE-R-014).
+      queueMicrotask(() => {
+        if (current) setNoWebGL(true);
+      });
+      report('failed');
+      return () => {
+        current = false;
+      };
+    }
+    report('loading');
+    const quality = initialQuality(support.constrained);
+    host.dataset.sceneQuality = quality;
+    const handle = createScene(host, {
+      mode,
+      quality,
+      reduced: prefersReducedMotion(),
+      weather: () => view.current.weather,
+      phase: () => view.current.phase,
+      showBottle: () => view.current.showBottle,
+      onStatus: report,
+      onController: (c) => callbacks.current.onController?.(c),
+      onQuality: (q) => {
+        host.dataset.sceneQuality = q;
+      },
+      onRestored: () => {
+        // The GPU handed the context back: rebuild, a bounded number of times per visit.
+        if (current && restores.current < MAX_AUTO_RESTORES) {
+          restores.current++;
+          setAttempt((a) => a + 1);
+        }
+      },
+    });
+    handleRef.current = handle;
+    return () => {
+      current = false;
+      handleRef.current = null;
+      handle.dispose();
+      callbacks.current.onController?.(null);
+    };
+  }, [mode, attempt]);
+
+  const retry = () => {
+    restores.current = 0;
+    setAttempt((a) => a + 1);
+  };
+  const unavailable = status === 'failed' || status === 'lost';
+  const notice = unavailable && showFallback;
 
   return (
-    // Decorative while it draws; when it cannot, the reason must reach a screen reader too, so
+    // Decorative while it draws; when it cannot, the notice must reach a screen reader too, so
     // the host stops hiding its contents (audit A11Y-008).
     <div
       ref={hostRef}
-      className={`shore-scene ${mode}${ready ? ' ready' : ''}`}
-      aria-hidden={failed ? undefined : true}
+      className={`shore-scene ${mode}${status === 'ready' ? ' ready' : ''}`}
+      data-scene-state={status}
+      aria-hidden={notice ? undefined : true}
     >
       <div
         className="poster"
         aria-hidden
         style={{ backgroundImage: `url(${mode === 'throw' ? TEX.skyThrow : TEX.skyShore})` }}
       />
-      {failed ? (
-        <p className="scene-fallback" role="status">
-          {mode === 'sea'
-            ? 'Real-time view unavailable on this device.'
-            : 'The shore needs WebGL, which this browser cannot provide.'}
-        </p>
+      {notice ? (
+        <div className="scene-fallback" role="status">
+          <p>{sceneNotice(mode, status, noWebGL)}</p>
+          {noWebGL ? null : (
+            <button type="button" className="btn-secondary scene-retry" onClick={retry}>
+              Try again
+            </button>
+          )}
+        </div>
       ) : null}
     </div>
   );

@@ -43,8 +43,35 @@ export function releaseOriginProblem(raw) {
   return null;
 }
 
-function run(cmd, args, env) {
-  execFileSync(cmd, args, { cwd: WEB, stdio: 'inherit', env: { ...process.env, ...env } });
+// How to start pnpm itself. Run through `pnpm …`, npm_execpath names pnpm's JavaScript entry
+// point, which is started with this same Node (process.execPath): no shell and no PATH lookup,
+// so it works the same on Windows, where `pnpm` is a .cmd shim that execFile cannot start
+// without a shell, and on Linux and macOS. A native pnpm executable in npm_execpath is started
+// directly. Run with plain `node`, it falls back to the pnpm on PATH, through `pnpm.cmd` and
+// a shell on Windows (the arguments are this script's own constants).
+export function pnpmCommand(
+  env = process.env,
+  platform = process.platform,
+  node = process.execPath,
+) {
+  const entry = env.npm_execpath;
+  if (entry && /pnpm/i.test(entry)) {
+    if (/\.(c|m)?js$/i.test(entry)) return { file: node, prefix: [entry], shell: false };
+    return { file: entry, prefix: [], shell: false };
+  }
+  return platform === 'win32'
+    ? { file: 'pnpm.cmd', prefix: [], shell: true }
+    : { file: 'pnpm', prefix: [], shell: false };
+}
+
+function pnpm(args, env) {
+  const cmd = pnpmCommand();
+  execFileSync(cmd.file, [...cmd.prefix, ...args], {
+    cwd: WEB,
+    stdio: 'inherit',
+    shell: cmd.shell,
+    env: { ...process.env, ...env },
+  });
 }
 
 function filesUnder(dir) {
@@ -74,8 +101,8 @@ function main() {
   const origin = new URL(apiOrigin).origin;
 
   // A production bundle in both modes: development controls exist only under `vite dev`.
-  run('pnpm', ['exec', 'tsc', '--noEmit']);
-  run('pnpm', ['exec', 'vite', 'build', '--mode', 'production'], { VITE_MIB_API_ORIGIN: origin });
+  pnpm(['exec', 'tsc', '--noEmit']);
+  pnpm(['exec', 'vite', 'build', '--mode', 'production'], { VITE_MIB_API_ORIGIN: origin });
 
   const dist = path.join(WEB, 'dist');
   if (mode === 'release') {
@@ -93,7 +120,7 @@ function main() {
     path.join(dist, 'seayou-build.json'),
     `${JSON.stringify({ mode, apiOrigin: origin }, null, 2)}\n`,
   );
-  run('pnpm', ['exec', 'cap', 'sync', 'android'], { SEAYOU_ANDROID_MODE: mode });
+  pnpm(['exec', 'cap', 'sync', 'android'], { SEAYOU_ANDROID_MODE: mode });
   console.log(`\nAndroid project synced for ${mode}, API ${origin}.`);
 }
 
